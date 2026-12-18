@@ -51,6 +51,14 @@ class TestBasics(unittest.TestCase):
         expr = CronExpr.parse("5/20 * * * *")
         self.assertEqual(sorted(expr.minutes), [5, 25, 45])
 
+    def test_wed_and_jul_names_not_quartz(self):
+        # W in WED and L in JUL must not trip the Quartz-extension check.
+        self.assertEqual(CronExpr.parse("0 0 * JUL WED").months, frozenset({7}))
+        self.assertEqual(walls("0 0 * * WED", "2026-12-19", count=1),
+                         ["2026-12-23 00:00"])
+        self.assertEqual(walls("0 0 * * MON-WED", "2026-12-19", count=1),
+                         ["2026-12-21 00:00"])
+
     def test_names_case_insensitive(self):
         expr = CronExpr.parse("0 0 * jan mon")
         self.assertEqual(expr.months, frozenset({1}))
@@ -119,6 +127,10 @@ class TestCalendarEdges(unittest.TestCase):
         # 2100 is not a leap year: 2096 -> 2104 is an 8-year gap.
         self.assertEqual(walls("0 0 29 2 *", "2097-01-01", count=1),
                          ["2104-02-29 00:00"])
+
+    def test_many_feb_29_fires_within_horizon(self):
+        result = walls("0 0 29 2 *", "2026-01-01", count=15)
+        self.assertEqual(result[-1], "2084-02-29 00:00")
 
     def test_month_end_31_skips_short_months(self):
         self.assertEqual(walls("0 0 31 * *", "2026-01-30", count=3),
@@ -243,11 +255,83 @@ class TestDstOverlap(unittest.TestCase):
                           "2026-04-05T01:45:00+10:30"])
         self.assertEqual(result[1].utc - result[0].utc, timedelta(minutes=30))
 
+    def test_casablanca_negative_dst(self):
+        # Morocco falls back for Ramadan: 2026-02-15 02:30 repeats
+        # (+01:00 then +00:00), the reverse of northern-hemisphere DST.
+        result = fires("30 2 * * *", "2026-02-15", "Africa/Casablanca",
+                       count=2, overlap="both")
+        self.assertEqual([f.when.isoformat() for f in result],
+                         ["2026-02-15T02:30:00+01:00",
+                          "2026-02-15T02:30:00+00:00"])
+
+    def test_kathmandu_three_quarter_hour_offset(self):
+        result = fires("0 0 * * *", "2026-01-01", "Asia/Kathmandu", count=1)
+        self.assertEqual(result[0].when.utcoffset(), timedelta(hours=5, minutes=45))
+
     def test_no_dst_timezone_is_regular(self):
         result = fires("30 2 * * *", "2026-03-07", "Asia/Bangkok", count=3)
         self.assertEqual([f.when.utcoffset() for f in result],
                          [timedelta(hours=7)] * 3)
         self.assertTrue(all(f.note == "regular local time" for f in result))
+
+
+class TestZoneSweep(unittest.TestCase):
+    def test_daily_across_2026_sorted_in_many_zones(self):
+        zones = ["UTC", "America/New_York", "America/Santiago",
+                 "Europe/London", "Europe/Berlin", "Africa/Casablanca",
+                 "Asia/Bangkok", "Asia/Kathmandu", "Australia/Lord_Howe",
+                 "Australia/Sydney", "Pacific/Apia", "Pacific/Chatham",
+                 "Antarctica/Troll", "America/St_Johns"]
+        for tz in zones:
+            result = fires("30 2 * * *", "2026-01-01", tz, count=370,
+                           gap="shift", overlap="both")
+            self.assertEqual([f.utc for f in result],
+                             sorted(f.utc for f in result), tz)
+
+
+class TestReviewerFindings(unittest.TestCase):
+    def test_skipped_all_listed_in_wall_order(self):
+        # Every minute of the NY gap hour is listed before the 03:00 fire.
+        result = fires("* * * * *", "2026-03-08T01:59", "America/New_York",
+                       count=2, include_skipped=True)
+        kinds = [f.kind for f in result]
+        self.assertEqual(kinds, ["skipped"] * 60 + ["fire", "fire"])
+        self.assertEqual(result[0].when.strftime("%H:%M"), "02:00")
+        self.assertEqual(result[59].when.strftime("%H:%M"), "02:59")
+
+    def test_skipped_apia_whole_day_all_listed(self):
+        result = next_fires("* * * * *", "Pacific/Apia",
+                            datetime(2011, 12, 30, 9, 59, tzinfo=UTC),
+                            count=1, include_skipped=True)
+        self.assertEqual([f.kind for f in result].count("skipped"), 1440)
+        self.assertEqual(result[-1].when.strftime("%Y-%m-%d %H:%M"),
+                         "2011-12-31 00:00")
+
+    def test_skipped_before_start_not_listed(self):
+        result = fires("30 2 * * *", "2026-03-08T03:15", "America/New_York",
+                       count=1, include_skipped=True)
+        self.assertEqual([f.kind for f in result], ["fire"])
+        self.assertEqual(result[0].when.strftime("%Y-%m-%d"), "2026-03-09")
+
+    def test_date_boundaries_raise_cron_error_not_overflow(self):
+        with self.assertRaises(NoFireError):
+            next_fires("0 0 1 1 *", "UTC",
+                       datetime(9990, 1, 1, tzinfo=UTC), count=20)
+        result = next_fires("* * * * *", "UTC",
+                            datetime(1, 1, 1, tzinfo=UTC), count=1)
+        self.assertEqual(result[0].when.year, 1)
+
+    def test_fixed_offset_tzinfo_accepted(self):
+        result = next_fires("@daily", timezone(timedelta(hours=7)),
+                            datetime(2026, 1, 1, tzinfo=UTC), count=1)
+        self.assertEqual(result[0].when.utcoffset(), timedelta(hours=7))
+
+    def test_star_slash_one_counts_as_restricted(self):
+        # Documented divergence from cronie: */1 is restricted, so OR
+        # semantics make this fire daily, not only on Mondays.
+        self.assertEqual(walls("0 0 */1 * MON", "2026-12-19", count=3),
+                         ["2026-12-20 00:00", "2026-12-21 00:00",
+                          "2026-12-22 00:00"])
 
 
 class TestHostileInput(unittest.TestCase):
@@ -368,6 +452,22 @@ class TestCli(unittest.TestCase):
         proc = self.run_cli("0 0 31 2 *", "--from", "2026-01-01")
         self.assertEqual(proc.returncode, 2)
         self.assertIn("impossible", proc.stderr)
+
+    def test_cli_naive_from_in_gap_refused(self):
+        proc = self.run_cli("30 2 * * *", "--tz", "America/New_York",
+                            "--from", "2026-03-08T02:30")
+        self.assertEqual(proc.returncode, 2)
+        self.assertIn("nonexistent or ambiguous", proc.stderr)
+
+    def test_cli_naive_from_ambiguous_refused(self):
+        proc = self.run_cli("30 1 * * *", "--tz", "America/New_York",
+                            "--from", "2026-11-01T01:30")
+        self.assertEqual(proc.returncode, 2)
+
+    def test_cli_year_9999_no_traceback(self):
+        proc = self.run_cli("* * * * *", "--from", "9999-12-31T23:59")
+        self.assertEqual(proc.returncode, 2)
+        self.assertNotIn("Traceback", proc.stderr)
 
     def test_cli_z_suffix_start(self):
         proc = self.run_cli("@daily", "--from", "2026-01-01T00:00:00Z",

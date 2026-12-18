@@ -56,13 +56,14 @@ python3 cronfire.py "0 0 29 2 *" --tz Asia/Bangkok --from 2025-01-01 --count 2
 # 2032-02-29T00:00:00+07:00  (2032-02-28T17:00Z)
 
 python3 cronfire.py "0 0 31 2 *" --from 2026-01-01
-# cronfire: error: only 0 fire(s) for '0 0 31 2 *' in UTC within 17 years
+# cronfire: error: only 0 fire(s) for '0 0 31 2 *' in UTC within 60 years
 # after 2026-01-01T00:00:00+00:00; the schedule may be impossible
 # (e.g. February 31)        [exit code 2]
 ```
 
 Options: `--tz` (IANA name, default `UTC`), `--from` (ISO 8601 start; a
-naive value is read as wall time in `--tz`, default now), `--count`
+naive value is read as wall time in `--tz` — and refused if that wall time
+is nonexistent or ambiguous there, rather than guessed; default now), `--count`
 (1–1000, default 5), `--gap skip|shift`, `--overlap first|second|both`,
 `--explain`.
 
@@ -84,7 +85,7 @@ for fire in next_fires("30 2 * * *", "America/New_York",
 python3 -m unittest discover -s tests -v
 ```
 
-51 tests, all passing, standard library only. The suite includes a
+65 tests, all passing, standard library only. The suite includes a
 brute-force cross-check: 60 seeded random expressions are compared against
 an independent minute-by-minute scan.
 
@@ -93,12 +94,14 @@ an independent minute-by-minute scan.
 - **POSIX DOM/DOW semantics.** When both day-of-month and day-of-week are
   restricted (neither is `*`), a day matches if *either* matches — so
   `0 0 13 * FRI` fires on every Friday *and* every 13th. `*/2` counts as
-  restricted. This is the classic cron behaviour and the single most
+  restricted, and so does `*/1` (a documented divergence from cronie's
+  star-flag rule: `0 0 */1 * MON` fires daily here). This is the classic cron behaviour and the single most
   common source of "my job ran on the wrong day", so it is tested
   explicitly.
 - **DST gap policy is explicit, never silent.** `gap=skip` (default) drops
   a fire whose local time never occurs, and `--explain` / `include_skipped`
-  lists it as SKIPPED with the reason. `gap=shift` moves it forward by the
+  lists every such skipped fire — in wall-clock order, up to the last fire
+  shown — as SKIPPED with the reason. `gap=shift` moves it forward by the
   exact size of the clock jump (1 hour in New York, 30 minutes in
   Australia/Lord_Howe, 24 hours for Pacific/Apia's skipped 2011-12-30),
   preserving "minutes past the jump". If a shifted fire lands on the same
@@ -118,10 +121,9 @@ an independent minute-by-minute scan.
   extensions (`?`, `L`, `W`, `#`), unknown timezones, naive start
   datetimes, and oversized inputs (expression > 1000 chars, count > 1000)
   all raise a specific error; the CLI exits with code 2.
-- **Impossible schedules terminate.** The search horizon is at least 12
-  years (enough for Feb 29 across a non-leap century, 2096 → 2104) and
-  grows with `--count`, capped at 60 years. `0 0 31 2 *` therefore errors
-  clearly instead of hanging.
+- **Impossible schedules terminate.** The search horizon is 60 years
+  (enough for Feb 29 across a non-leap century, 2096 → 2104, many times
+  over), so `0 0 31 2 *` errors clearly instead of hanging.
 - **Small on purpose.** The whole calculator plus CLI is one
   standard-library-only file, `cronfire.py`, at 296 lines (`wc -l`), no
   line over 120 characters — built to Precision standards while staying
@@ -131,7 +133,8 @@ an independent minute-by-minute scan.
 
 - DST gaps and overlaps in America/New_York, Europe/London,
   Australia/Lord_Howe (30-minute shifts), Pacific/Apia (whole skipped
-  day), and Asia/Bangkok (no DST); gap boundary minutes; starting between
+  day), Africa/Casablanca (negative DST for Ramadan), and Asia/Bangkok
+  (no DST); gap boundary minutes; starting between
   the two occurrences of a repeated time; shift landing on an existing
   fire.
 - Feb 29 in leap years and across the non-leap year 2100; day 31 skipping
@@ -150,9 +153,9 @@ an independent minute-by-minute scan.
   (`?`, `L`, `W`, `#`) — these are rejected with an explanation rather
   than misinterpreted.
 - `@reboot` is rejected: it depends on daemon startup, not the calendar.
-- A single call returns at most 1000 fires and searches at most 60 years
-  ahead, so very rare schedules with a huge count raise `NoFireError`
-  stating how far was searched.
+- A single call returns at most 1000 fires and searches 60 years ahead,
+  so a very rare schedule with a huge count (e.g. 1000 Feb-29 fires)
+  raises `NoFireError` stating how many were found.
 - Results are only as current as the operating system's tz database.
 
 ## AI use disclosure

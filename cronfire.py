@@ -1,41 +1,30 @@
 """Cronfire: cron next-fire calculator that explains timezone/DST edges.
-
 Standard library only; five-field cron plus @macros. Each result carries a
-note: regular, ambiguous (repeated), shifted, or skipped (nonexistent).
-"""
+note: regular, ambiguous (repeated), shifted, or skipped (nonexistent)."""
 from __future__ import annotations
 
 import argparse
 import sys
 from dataclasses import dataclass
-from datetime import date, datetime, timedelta, timezone
+from datetime import date, datetime, timedelta, timezone, tzinfo
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 __version__ = "1.0.0"
-MACROS = {"@yearly": "0 0 1 1 *", "@annually": "0 0 1 1 *",
-          "@monthly": "0 0 1 * *", "@weekly": "0 0 * * 0",
-          "@daily": "0 0 * * *", "@midnight": "0 0 * * *",
+MACROS = {"@yearly": "0 0 1 1 *", "@annually": "0 0 1 1 *", "@monthly": "0 0 1 * *",
+          "@weekly": "0 0 * * 0", "@daily": "0 0 * * *", "@midnight": "0 0 * * *",
           "@hourly": "0 * * * *"}
-MONTHS = {n: i + 1 for i, n in enumerate(
-    "JAN FEB MAR APR MAY JUN JUL AUG SEP OCT NOV DEC".split())}
+MONTHS = {n: i + 1 for i, n in enumerate("JAN FEB MAR APR MAY JUN JUL AUG SEP OCT NOV DEC".split())}
 WEEKDAYS = {n: i for i, n in enumerate("SUN MON TUE WED THU FRI SAT".split())}
 # (field name, lowest value, highest value, name table); dow 0 and 7 = Sunday
-FIELDS = (("minute", 0, 59, {}), ("hour", 0, 23, {}),
-          ("day-of-month", 1, 31, {}), ("month", 1, 12, MONTHS),
-          ("day-of-week", 0, 7, WEEKDAYS))
-MAX_EXPRESSION_CHARS = 1000
-MAX_COUNT = 1000
-GAP_POLICIES = ("skip", "shift")
-OVERLAP_POLICIES = ("first", "second", "both")
-
+FIELDS = (("minute", 0, 59, {}), ("hour", 0, 23, {}), ("day-of-month", 1, 31, {}),
+          ("month", 1, 12, MONTHS), ("day-of-week", 0, 7, WEEKDAYS))
+MAX_EXPRESSION_CHARS, MAX_COUNT = 1000, 1000
+GAP_POLICIES, OVERLAP_POLICIES = ("skip", "shift"), ("first", "second", "both")
 
 class CronError(ValueError):
     """The expression, timezone, or arguments are invalid."""
-
-
 class NoFireError(CronError):
     """No (further) fire time exists inside the search horizon."""
-
 
 @dataclass(frozen=True)
 class Fire:
@@ -47,7 +36,6 @@ class Fire:
     def utc(self) -> datetime:
         return self.when.astimezone(timezone.utc)
 
-
 def _value(token, field, lo, hi, names):
     if token.upper() in names:
         return names[token.upper()]
@@ -57,7 +45,6 @@ def _value(token, field, lo, hi, names):
     if not lo <= value <= hi:
         raise CronError(f"{field} value {value} out of range {lo}-{hi}")
     return value
-
 
 def _parse_field(text, field, lo, hi, names):
     values, parts = set(), text.split(",")
@@ -83,7 +70,8 @@ def _parse_field(text, field, lo, hi, names):
             start = _value(low_text, field, lo, hi, names)
             end = _value(high_text, field, lo, hi, names)
             if start > end:
-                raise CronError(f"reversed range in {field}: {part!r} (write FRI-SUN as 5-7)")
+                hint = " (write FRI-SUN as 5-7)" if field == "day-of-week" else ""
+                raise CronError(f"reversed range in {field}: {part!r}{hint}")
         elif base:
             start = _value(base, field, lo, hi, names)
             end = hi if slash else start  # "5/15" means "5-max/15"
@@ -94,7 +82,6 @@ def _parse_field(text, field, lo, hi, names):
         values = {0 if v == 7 else v for v in values}
     return frozenset(values)
 
-
 @dataclass(frozen=True)
 class CronExpr:
     source: str
@@ -103,13 +90,14 @@ class CronExpr:
     days_of_month: frozenset
     months: frozenset
     days_of_week: frozenset
+    # restricted = the field text is not exactly "*"
     dom_restricted: bool
     dow_restricted: bool
 
     @classmethod
     def parse(cls, expression):
-        if not isinstance(expression, str):
-            raise CronError("cron expression must be a string")
+        if not isinstance(expression, str) or not expression.isascii():
+            raise CronError("cron expression must be a plain ASCII string")
         if len(expression) > MAX_EXPRESSION_CHARS:
             raise CronError(f"expression longer than {MAX_EXPRESSION_CHARS} characters")
         text = expression.strip()
@@ -121,8 +109,11 @@ class CronExpr:
             if text.lower() not in MACROS:
                 raise CronError(f"unknown macro: {text!r}")
             text = MACROS[text.lower()]
+        scrubbed = text.upper()
+        for name in list(MONTHS) + list(WEEKDAYS):  # WED/JUL are not Quartz
+            scrubbed = scrubbed.replace(name, "")
         for char in "?LW#":
-            if char in text:
+            if char in scrubbed:
                 raise CronError(f"{char!r} is a Quartz-style extension, not supported")
         fields = text.split()
         if len(fields) != 5:
@@ -137,15 +128,14 @@ class CronExpr:
             return False
         dom_ok = day.day in self.days_of_month
         dow_ok = (day.weekday() + 1) % 7 in self.days_of_week  # Sun=0..Sat=6
-        if self.dom_restricted and self.dow_restricted:
-            return dom_ok or dow_ok  # POSIX cron OR semantics
-        return dom_ok and dow_ok
-
+        # POSIX cron: both restricted -> OR; otherwise the restricted one rules
+        return dom_ok or dow_ok if self.dom_restricted and self.dow_restricted \
+            else dom_ok and dow_ok
 
 def _resolve(naive, tz, gap, overlap):
     """Map one wall time to (sort_key_utc, Fire) pairs, classifying it by
-    round-tripping both folds through UTC: both valid with different
-    offsets = ambiguous; neither valid = nonexistent; else regular."""
+    round-tripping both folds through UTC: both valid with different offsets
+    = ambiguous; neither valid = nonexistent; else regular."""
     valid = []
     for fold in (0, 1):
         aware = naive.replace(tzinfo=tz, fold=fold)
@@ -166,22 +156,22 @@ def _resolve(naive, tz, gap, overlap):
         return [(Fire(w, n).utc, Fire(w, n)) for w, n in chosen]
     # Nonexistent: fold=0/1 carry the pre-/post-jump offsets; their
     # difference is the size of the clock jump.
-    jump = (naive.replace(tzinfo=tz, fold=1).utcoffset()
-            - naive.replace(tzinfo=tz, fold=0).utcoffset())
+    jump = naive.replace(tzinfo=tz, fold=1).utcoffset() - naive.replace(tzinfo=tz, fold=0).utcoffset()
     label = f"{naive:%Y-%m-%d %H:%M} does not exist in {tz} (clocks jump forward {jump})"
     if gap == "shift" and jump > timedelta(0):
+        try:
+            shifted = _resolve(naive + jump, tz, "skip", overlap)
+        except OverflowError:
+            shifted = []
         out = [(key, Fire(f.when, f"{label}; shifted forward by {jump} (gap=shift)"))
-               for key, f in _resolve(naive + jump, tz, "skip", overlap)
-               if f.kind == "fire"]
+               for key, f in shifted if f.kind == "fire"]
         if out:
             return out
-    skipped = Fire(naive.replace(tzinfo=tz, fold=0),
-                   f"{label}; skipped (gap=skip)", kind="skipped")
+    skipped = Fire(naive.replace(tzinfo=tz, fold=0), f"{label}; skipped (gap=skip)", "skipped")
     return [(skipped.utc, skipped)]
 
-
 def _load_timezone(tz):
-    if isinstance(tz, ZoneInfo):
+    if isinstance(tz, tzinfo):
         return tz
     if not isinstance(tz, str) or not tz:
         raise CronError("timezone must be an IANA name such as 'Europe/London'")
@@ -190,31 +180,32 @@ def _load_timezone(tz):
     except (ZoneInfoNotFoundError, ValueError) as exc:
         raise CronError(f"unknown timezone: {tz!r}") from exc
 
-
 def next_fires(expression, tz, start, count=5, gap="skip", overlap="first",
                include_skipped=False):
     """Next `count` fires strictly after aware datetime `start`.
-
-    gap="skip"|"shift" handles a local time that never occurs (shift moves
-    it forward by the clock jump); overlap="first"|"second"|"both" handles
-    a repeated local time. include_skipped interleaves skipped fires
-    (kind="skipped", not counted). NoFireError if `count` fires do not
-    occur within the horizon (>=12 years, capped at 60)."""
+    gap="skip"|"shift" handles a local time that never occurs (shift moves it
+    forward by the clock jump); overlap="first"|"second"|"both" handles a
+    repeated local time. include_skipped interleaves every skipped fire
+    (kind="skipped", not counted) whose wall time is after the start wall
+    time and no later than the last fire. NoFireError if `count` fires do
+    not occur within the 60-year search horizon."""
     if isinstance(count, bool) or not isinstance(count, int) or not 1 <= count <= MAX_COUNT:
         raise CronError(f"count must be an integer between 1 and {MAX_COUNT}")
-    if gap not in GAP_POLICIES:
-        raise CronError(f"gap must be one of {GAP_POLICIES}, got {gap!r}")
-    if overlap not in OVERLAP_POLICIES:
-        raise CronError(f"overlap must be one of {OVERLAP_POLICIES}, got {overlap!r}")
+    for name, value, allowed in (("gap", gap, GAP_POLICIES),
+                                 ("overlap", overlap, OVERLAP_POLICIES)):
+        if value not in allowed:
+            raise CronError(f"{name} must be one of {allowed}, got {value!r}")
     if not isinstance(start, datetime) or start.utcoffset() is None:
         raise CronError("start must be a timezone-aware datetime")
     expr = expression if isinstance(expression, CronExpr) else CronExpr.parse(expression)
     zone, start_utc = _load_timezone(tz), start.astimezone(timezone.utc)
     # Start days early: a shifted fire's wall date can precede the local start.
-    first_day = start.astimezone(zone).date() - timedelta(days=3)
-    horizon_days = min(366 * (12 + count), 366 * 60)
+    local_day = start.astimezone(zone).date()
+    first_day = local_day - timedelta(days=min(3, local_day.toordinal() - 1))
+    horizon_days = 366 * 60  # covers Feb 29 across a non-leap century
+    scan_days = min(horizon_days, (date.max - first_day).days + 1)
     events, fires_found, stop_after = [], 0, None
-    for offset in range(horizon_days):
+    for offset in range(scan_days):
         day = first_day + timedelta(days=offset)
         if stop_after is not None and day > stop_after:
             break
@@ -231,22 +222,26 @@ def next_fires(expression, tz, start, count=5, gap="skip", overlap="first",
             # Later wall days can yield earlier instants: scan extra days.
             stop_after = day + timedelta(days=3)
     events.sort(key=lambda item: (item[0], item[1]))
-    result, taken = [], 0
-    for _, _, fire in events:
-        if fire.kind == "fire":
+    fires = [f for _, _, f in events if f.kind == "fire"][:count]
+    taken, result = len(fires), fires
+    if taken == count and include_skipped:
+        start_wall = start.astimezone(zone).replace(tzinfo=None)
+        wall = lambda f: f.when.replace(tzinfo=None)  # noqa: E731
+        pending = sorted((f for _, _, f in events if f.kind == "skipped"
+                          and start_wall < wall(f) <= wall(fires[-1])),
+                         key=wall)
+        result = []
+        for fire in fires:
+            while pending and wall(pending[0]) <= wall(fire):
+                result.append(pending.pop(0))
             result.append(fire)
-            taken += 1
-            if taken == count:
-                break
-        elif include_skipped:
-            result.append(fire)
+        result.extend(pending)
     if taken < count:
         raise NoFireError(
             f"only {taken} fire(s) for {expr.source!r} in {zone} within "
             f"{horizon_days // 366} years after {start.isoformat()}; the "
             "schedule may be impossible (e.g. February 31)")
     return result
-
 
 def main(argv=None):
     parser = argparse.ArgumentParser(prog="cronfire", description=
@@ -259,12 +254,11 @@ def main(argv=None):
                         help=f"fires to show (1-{MAX_COUNT})")
     parser.add_argument("--gap", choices=GAP_POLICIES, default="skip",
                         help="nonexistent local time: skip or shift")
-    parser.add_argument("--overlap", choices=OVERLAP_POLICIES,
-                        default="first", help="repeated local time policy")
+    parser.add_argument("--overlap", choices=OVERLAP_POLICIES, default="first",
+                        help="repeated local time policy")
     parser.add_argument("--explain", action="store_true",
                         help="note every fire; list skipped nonexistent ones")
-    parser.add_argument("--version", action="version",
-                        version=f"cronfire {__version__}")
+    parser.add_argument("--version", action="version", version=f"cronfire {__version__}")
     args = parser.parse_args(argv)
     try:
         zone = _load_timezone(args.tz)
@@ -274,6 +268,10 @@ def main(argv=None):
             raw = args.start[:-1] + "+00:00" if args.start.endswith("Z") else args.start
             start = datetime.fromisoformat(raw)
             if start.utcoffset() is None:
+                probe = _resolve(start, zone, "skip", "both")
+                if probe[0][1].kind == "skipped" or len(probe) > 1:
+                    raise CronError(f"--from {args.start} is nonexistent or "
+                                    f"ambiguous in {args.tz}; add a UTC offset")
                 start = start.replace(tzinfo=zone)
         fires = next_fires(args.expression, zone, start, count=args.count,
                            gap=args.gap, overlap=args.overlap,
@@ -281,16 +279,18 @@ def main(argv=None):
     except (CronError, ValueError) as exc:
         print(f"cronfire: error: {exc}", file=sys.stderr)
         return 2
-    for fire in fires:
-        if fire.kind == "skipped":
-            print(f"{fire.when:%Y-%m-%d %H:%M} {args.tz}  SKIPPED  {fire.note}")
-        else:
-            line = f"{fire.when.isoformat()}  ({fire.utc:%Y-%m-%dT%H:%MZ})"
-            if args.explain or fire.note != "regular local time":
-                line += f"  {fire.note}"
-            print(line)
+    try:
+        for fire in fires:
+            if fire.kind == "skipped":
+                print(f"{fire.when:%Y-%m-%d %H:%M} {args.tz}  SKIPPED  {fire.note}")
+            else:
+                line = f"{fire.when.isoformat()}  ({fire.utc:%Y-%m-%dT%H:%MZ})"
+                if args.explain or fire.note != "regular local time":
+                    line += f"  {fire.note}"
+                print(line)
+    except BrokenPipeError:
+        pass  # downstream closed the pipe; exit quietly
     return 0
-
 
 if __name__ == "__main__":
     raise SystemExit(main())
