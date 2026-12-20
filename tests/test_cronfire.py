@@ -326,6 +326,40 @@ class TestReviewerFindings(unittest.TestCase):
                             datetime(2026, 1, 1, tzinfo=UTC), count=1)
         self.assertEqual(result[0].when.utcoffset(), timedelta(hours=7))
 
+    def test_last_day_of_year_9999_fires(self):
+        # stop_after = day + 3 must not overflow past date.max.
+        result = next_fires("* * * * *", "UTC",
+                            datetime(9999, 12, 31, 23, 50, tzinfo=UTC),
+                            count=5)
+        self.assertEqual(result[-1].when.minute, 55)
+
+    def test_fire_beyond_utc_range_is_no_fire_not_overflow(self):
+        # 9999-12-31 23:59 at UTC-12 is in year 10000 UTC: unrepresentable.
+        with self.assertRaises(NoFireError):
+            next_fires("59 23 * * *", "Etc/GMT+12",
+                       datetime(9999, 12, 31, 12, 0, tzinfo=UTC), count=1)
+
+    def test_start_outside_utc_range(self):
+        from datetime import timezone as tz_mod
+        # Start instant after datetime.max UTC: nothing can follow it.
+        with self.assertRaises(NoFireError):
+            next_fires("* * * * *", "UTC",
+                       datetime(9999, 12, 31, 23, 59,
+                                tzinfo=tz_mod(timedelta(hours=-12))), count=1)
+        # Start instant before year 1 UTC: first representable fire wins.
+        result = next_fires("* * * * *", "UTC",
+                            datetime(1, 1, 1, 0, 30,
+                                     tzinfo=tz_mod(timedelta(hours=14))),
+                            count=1)
+        self.assertEqual(result[0].when, datetime(1, 1, 1, tzinfo=UTC))
+
+    def test_year_one_in_ahead_timezone(self):
+        # Tokyo LMT is +09:18:59 in year 1; wall times before 09:19 that
+        # day fall in year 0 UTC and must be skipped, not overflow.
+        result = next_fires("* * * * *", "Asia/Tokyo",
+                            datetime(1, 1, 1, tzinfo=UTC), count=1)
+        self.assertEqual(result[0].when.strftime("%H:%M"), "09:19")
+
     def test_star_slash_one_counts_as_restricted(self):
         # Documented divergence from cronie: */1 is restricted, so OR
         # semantics make this fire daily, not only on Mondays.
@@ -466,6 +500,18 @@ class TestCli(unittest.TestCase):
 
     def test_cli_year_9999_no_traceback(self):
         proc = self.run_cli("* * * * *", "--from", "9999-12-31T23:59")
+        self.assertEqual(proc.returncode, 2)
+        self.assertNotIn("Traceback", proc.stderr)
+
+    def test_cli_last_day_no_traceback(self):
+        proc = self.run_cli("* * * * *", "--from", "9999-12-31T23:50",
+                            "--count", "5")
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertIn("9999-12-31T23:55", proc.stdout)
+
+    def test_cli_naive_from_beyond_utc_range_exit_2(self):
+        proc = self.run_cli("* * * * *", "--tz", "Pacific/Niue",
+                            "--from", "9999-12-31T23:30", "--count", "1")
         self.assertEqual(proc.returncode, 2)
         self.assertNotIn("Traceback", proc.stderr)
 

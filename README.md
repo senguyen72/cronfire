@@ -85,7 +85,7 @@ for fire in next_fires("30 2 * * *", "America/New_York",
 python3 -m unittest discover -s tests -v
 ```
 
-65 tests, all passing, standard library only. The suite includes a
+71 tests, all passing, standard library only. The suite includes a
 brute-force cross-check: 60 seeded random expressions are compared against
 an independent minute-by-minute scan.
 
@@ -125,7 +125,7 @@ an independent minute-by-minute scan.
   (enough for Feb 29 across a non-leap century, 2096 → 2104, many times
   over), so `0 0 31 2 *` errors clearly instead of hanging.
 - **Small on purpose.** The whole calculator plus CLI is one
-  standard-library-only file, `cronfire.py`, at 296 lines (`wc -l`), no
+  standard-library-only file, `cronfire.py`, at 293 lines (`wc -l`), no
   line over 120 characters — built to Precision standards while staying
   inside Sprint's 300-line discipline.
 
@@ -144,7 +144,10 @@ an independent minute-by-minute scan.
   case-insensitively; steps, ranges, lists, `5/20` meaning `5-max/20`;
   duplicate list values; all seven `@macros`; strictly-after semantics
   including a start time with seconds; year boundary.
-- The hostile-input list above, each rejected with a specific message.
+- The hostile-input list above, each rejected with a specific message;
+  dates at the edge of representable time (years 1 and 9999, starts and
+  fires whose UTC instant falls outside that range) handled without
+  tracebacks.
 - 60 random expressions cross-checked against a brute-force minute scan.
 
 ## Known limitations
@@ -157,6 +160,8 @@ an independent minute-by-minute scan.
   so a very rare schedule with a huge count (e.g. 1000 Feb-29 fires)
   raises `NoFireError` stating how many were found.
 - Results are only as current as the operating system's tz database.
+- Instants whose UTC equivalent falls outside years 1–9999 cannot be
+  represented and are treated as outside the search horizon.
 
 ## AI use disclosure
 
@@ -167,7 +172,7 @@ specified in a written plan before kickoff, and the AI drafted the code,
 tests, and this README after kickoff. Every claim in this README — test
 count, line count, example output — was verified by actually running the
 code. The team member reviewed the plan and retains final say on
-submission, and can explain the code: it is a single 296-line file built
+submission, and can explain the code: it is a single 293-line file built
 around one round-trip classification trick described above.
 
 ## Demo
